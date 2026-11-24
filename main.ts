@@ -39,10 +39,11 @@ const MIN_STAKE_LAMPORTS = (SOL * 5n) / 100n; // 0.05 SOL: never buy less
 // Momentum entry: how the tape must look over the last FLOW_SLOTS slots.
 const FLOW_SLOTS = 60;
 const MOM_MIN_TRADES = 6;
-const MOM_MIN_UP_BPS = 500; // +5% over the flow window
+const MOM_MIN_UP_BPS = 800; // +8% over the flow window
 const MOM_MAX_RUNUP_BPS = 10_000; // +100% from the first price seen
-const MOM_MIN_NET_SOL = (SOL * 3n) / 10n; // 0.3 SOL net buy flow
-const MOM_MIN_BUYERS = 3;
+const MOM_MIN_NET_SOL = (SOL * 5n) / 10n; // 0.5 SOL net buy flow
+const MOM_MIN_BUYERS = 4;
+const MOM_NEAR_HIGH_BPS = 9300; // price within 7% of the flow-window high
 const MOM_MIN_REAL_SOL = SOL; // 1 SOL of real reserves
 const MOM_MAX_REAL_SOL = SOL * 40n;
 const MOM_MIN_AGE_SLOTS = 10;
@@ -56,11 +57,11 @@ const DIP_RECOVER_BPS = 200; // +2% off the recent low
 const DIP_MIN_BUYS = 2;
 
 // Exits, in basis points of the position's cost.
-const TAKE_PROFIT_BPS = 1800; // +18%
-const STOP_LOSS_BPS = -900; // -9%
-const TRAIL_ARM_BPS = 1000; // start trailing once +10%
-const TRAIL_GIVEBACK_BPS = 600; // sell 6% below the peak gain
-const MAX_HOLD_SLOTS = 1200;
+const TAKE_PROFIT_BPS = 1200; // +12%
+const STOP_LOSS_BPS = -600; // -6%
+const TRAIL_ARM_BPS = 600; // start trailing once +6%
+const TRAIL_GIVEBACK_BPS = 400; // sell 4% below the peak gain
+const MAX_HOLD_SLOTS = 600;
 const STALE_SLOTS = 800; // no trade for this long and not in profit: exit
 
 // After an exit, do not re-enter the same coin for a while.
@@ -108,6 +109,20 @@ let buysFilled = 0;
 let sellsFilled = 0;
 let realizedLamports = 0n;
 let rejectedOrders = 0;
+
+// Diagnostics only (stderr, never stdout): which entry mode and which exit
+// reason actually makes or loses money, so the knobs above can be tuned on
+// evidence instead of hunches.
+const entriesByMode = new Map<string, number>();
+const pnlByMode = new Map<string, bigint>();
+const exitsByReason = new Map<string, number>();
+const pnlByReason = new Map<string, bigint>();
+const modeOfMint = new Map<string, string>();
+const pendingSell = new Map<string, { reason: string; cost: bigint }>();
+
+function addTo(map: Map<string, bigint>, key: string, delta: bigint): void {
+  map.set(key, (map.get(key) ?? 0n) + delta);
+}
 
 function coinFor(mint: string, slot: number): Coin {
   let c = coins.get(mint);
@@ -204,6 +219,8 @@ function momentumOk(c: Coin, slot: number, realSol: bigint): boolean {
   if (st.startPrice <= 0 || st.endPrice <= 0) return false;
   const upBps = Math.floor((st.endPrice / st.startPrice - 1) * 10_000);
   if (upBps < MOM_MIN_UP_BPS) return false;
+  // Continuation, not a top: the price must still sit near its window high.
+  if (st.high > 0 && Math.floor((st.endPrice / st.high) * 10_000) < MOM_NEAR_HIGH_BPS) return false;
   const runupBps = Math.floor((st.endPrice / c.firstPrice - 1) * 10_000);
   if (runupBps > MOM_MAX_RUNUP_BPS) return false;
   if (st.netSol < MOM_MIN_NET_SOL) return false;
@@ -268,8 +285,18 @@ await runBot({
       } else {
         sellsFilled += 1;
         const h = held.get(f.mint);
+        const ps = pendingSell.get(f.mint);
+        if (ps !== undefined) {
+          const pnl = BigInt(f.quote_lamports) - ps.cost;
+          realizedLamports += pnl;
+          addTo(pnlByReason, ps.reason, pnl);
+          exitsByReason.set(ps.reason, (exitsByReason.get(ps.reason) ?? 0) + 1);
+          const mode = modeOfMint.get(f.mint) ?? '?';
+          addTo(pnlByMode, mode, pnl);
+          pendingSell.delete(f.mint);
+          modeOfMint.delete(f.mint);
+        }
         if (h !== undefined) {
-          realizedLamports += BigInt(f.quote_lamports);
           held.delete(f.mint);
           const c = coins.get(f.mint);
           if (c !== undefined) c.coolUntil = slot + COOLDOWN_SLOTS;
@@ -334,6 +361,7 @@ await runBot({
                 ? 'hold'
                 : 'stale';
         console.error(`sell ${mint.slice(0, 8)} ${reason} gain=${g}bps slot=${slot} price=${price}`);
+        pendingSell.set(mint, { reason, cost: pos.cost_lamports });
         orders.push({
           side: 'sell',
           mint,
@@ -363,6 +391,9 @@ await runBot({
       if (cap < MIN_STAKE_LAMPORTS) continue;
       const amount = cap < STAKE_LAMPORTS ? cap : STAKE_LAMPORTS;
       if (free < amount + txFee) continue;
+      const mode = momentumOk(c, slot, curve.real_quote_reserves) ? 'mom' : 'dip';
+      entriesByMode.set(mode, (entriesByMode.get(mode) ?? 0) + 1);
+      modeOfMint.set(mint, mode);
       seenMints.add(mint);
       orders.push({
         side: 'buy',
@@ -379,10 +410,20 @@ await runBot({
 
   onDone(state) {
     const cashSol = Number(state.cash) / 1e9;
+    const fmt = (m: Map<string, bigint>): string =>
+      [...m.entries()].map(([k, v]) => `${k}=${(Number(v) / 1e9).toFixed(4)}`).join(' ');
     console.error(
       `done: cash=${cashSol.toFixed(4)} SOL fills=${fillsSeen} buys=${buysFilled} ` +
         `sells=${sellsFilled} rejected=${rejectedOrders} coins_touched=${seenMints.size} ` +
-        `open=${state.positions.size}`,
+        `open=${state.positions.size} realized=${(Number(realizedLamports) / 1e9).toFixed(4)} SOL`,
+    );
+    console.error(
+      `diag entries=${JSON.stringify(Object.fromEntries(entriesByMode))} ` +
+        `pnl_by_mode SOL: ${fmt(pnlByMode)}`,
+    );
+    console.error(
+      `diag exits=${JSON.stringify(Object.fromEntries(exitsByReason))} ` +
+        `pnl_by_reason SOL: ${fmt(pnlByReason)}`,
     );
   },
 });
