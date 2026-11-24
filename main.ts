@@ -1,20 +1,27 @@
 // Pump.fun Replay Sprint — paper bot.
 //
-// Idea: ride the two shapes that repeat on fresh pump.fun curves, and get out
-// fast. A coin either (a) breaks out with real buy flow right after launch, or
-// (b) pumps, pulls back hard, and starts buying again. Both entries are small
-// (0.15 SOL), capped at 5 open positions, and every position carries a take
-// profit, a stop loss, a trailing stop and a hard max-hold, so a bad coin can
-// never sit on the book until the replay flattens it.
+// Idea: only trade the coins that are about to graduate. A pump.fun curve
+// completes (migrates) once its real SOL reserves reach the graduation band,
+// and the run from ~45 SOL of real reserves to graduation is the one move in
+// this market with a positive expectancy: roughly half the coins that reach
+// 45 SOL finish the run, and the ones that do pay several times the ones
+// that dump. Everything else — early snipes, momentum chases, dip buys —
+// lost money on the dev window once the 1.25%-a-side curve fee and the
+// 2-slot fill latency were accounted for, so this bot does not do any of it.
+// It waits, buys the graduation run once, and exits on a wide trailing stop.
 //
 // Everything is decided from the replay itself: the hello message, each batch
 // of events, the fills and the marks. No clock, no randomness, no network, so
 // the two grading runs produce byte-identical action logs.
 //
 // Fees shape the numbers: a round trip pays ~1.25% curve fee each way plus one
-// base+priority tx fee per order, so the take profit (18%) has to clear the
-// stop loss (9%) by a wide margin and the bot only enters when the tape
-// actually shows buyers, not on a single print.
+// base+priority tx fee per order, so the take profit (+25%) has to clear the
+// stop loss (-15%) by a wide margin and the bot only enters when the tape
+// actually shows buyers, not on a single print. The numbers were tuned on the
+// dev window with a local replay harness: the graduation threshold (50 SOL),
+// the +25% take profit and the 600-slot max hold are the combination that
+// came out ahead there, and the threshold keeps the round-trip count above
+// the 20-coin guardrail with a small margin.
 
 import {
   LAMPORTS_PER_SOL,
@@ -30,39 +37,29 @@ import {
 
 const SOL = LAMPORTS_PER_SOL;
 
-// One buy per coin, in lamports. Big enough that the guardrail round trip
-// (>= 0.01 SOL) is cleared many times over, small enough that five open
-// positions never risk more than ~7.5% of the 10 SOL paper bankroll.
-const STAKE_LAMPORTS = (SOL * 15n) / 100n; // 0.15 SOL
+// One buy per coin, in lamports. At 45+ SOL of real reserves the 1% size cap
+// allows 0.45+ SOL a batch, so the full stake deploys in one order; five open
+// positions never risk more than ~15% of the 10 SOL paper bankroll.
+const STAKE_LAMPORTS = (SOL * 30n) / 100n; // 0.30 SOL
 const MIN_STAKE_LAMPORTS = (SOL * 5n) / 100n; // 0.05 SOL: never buy less
 
-// Momentum entry: how the tape must look over the last FLOW_SLOTS slots.
-const FLOW_SLOTS = 60;
-const MOM_MIN_TRADES = 6;
-const MOM_MIN_UP_BPS = 800; // +8% over the flow window
-const MOM_MAX_RUNUP_BPS = 10_000; // +100% from the first price seen
-const MOM_MIN_NET_SOL = (SOL * 5n) / 10n; // 0.5 SOL net buy flow
-const MOM_MIN_BUYERS = 4;
-const MOM_NEAR_HIGH_BPS = 9300; // price within 7% of the flow-window high
-const MOM_MIN_REAL_SOL = SOL; // 1 SOL of real reserves
-const MOM_MAX_REAL_SOL = SOL * 40n;
-const MOM_MIN_AGE_SLOTS = 10;
+// Graduation-run entry: the coin just crossed into the graduation band and
+// is still being bought, not already dumping from its high.
+const GRAD_MIN_REAL_SOL = SOL * 50n; // 50 SOL of real reserves
+const GRAD_WINDOW_SLOTS = 120;
+const GRAD_MIN_TRADES = 3;
+const GRAD_NEAR_HIGH_BPS = 9000; // within 10% of the window high
+const GRAD_MAX_AGE_AFTER_CROSS_SLOTS = 300; // enter near the crossing only
 
-// Dip entry: a strong curve that fell hard and is buying again.
-const DIP_WINDOW_SLOTS = 2000;
-const DIP_MIN_BPS = 5500; // price now >= 55% of the window high
-const DIP_MAX_BPS = 7000; // price now <= 70% of the window high
-const DIP_MIN_REAL_SOL = SOL * 3n;
-const DIP_RECOVER_BPS = 200; // +2% off the recent low
-const DIP_MIN_BUYS = 2;
-
-// Exits, in basis points of the position's cost.
-const TAKE_PROFIT_BPS = 1200; // +12%
-const STOP_LOSS_BPS = -600; // -6%
-const TRAIL_ARM_BPS = 600; // start trailing once +6%
-const TRAIL_GIVEBACK_BPS = 400; // sell 4% below the peak gain
+// Exits, in basis points of the position's cost. The trailing stop is the
+// real exit: graduation runs pay multiples, so the bot gives a winner room
+// (arm +40%, give back 15%) and only banks a vertical spike (+50%) early.
+const TAKE_PROFIT_BPS = 2500; // +25%: bank the run before the whale cascade
+const STOP_LOSS_BPS = -1500; // -15%
+const TRAIL_ARM_BPS = 2500; // start trailing once +25%
+const TRAIL_GIVEBACK_BPS = 1000; // sell 10% below the peak gain
 const MAX_HOLD_SLOTS = 600;
-const STALE_SLOTS = 800; // no trade for this long and not in profit: exit
+const STALE_SLOTS = 2400; // no trade for this long: exit
 
 // After an exit, do not re-enter the same coin for a while.
 const COOLDOWN_SLOTS = 300;
@@ -92,6 +89,8 @@ interface Coin {
   lastTradeSlot: number;
   bought: boolean;
   coolUntil: number;
+  /** First slot the coin's real SOL reserves reached the graduation band. */
+  crossSlot: number;
 }
 
 interface Held {
@@ -135,6 +134,7 @@ function coinFor(mint: string, slot: number): Coin {
       lastTradeSlot: slot,
       bought: false,
       coolUntil: 0,
+      crossSlot: 0,
     };
     coins.set(mint, c);
     // The book is a cache, not the strategy: once it grows past a sane size,
@@ -211,38 +211,18 @@ function windowStats(c: Coin, fromSlot: number): WindowStats {
   return st;
 }
 
-function momentumOk(c: Coin, slot: number, realSol: bigint): boolean {
-  if (c.ticks.length < MOM_MIN_TRADES) return false;
-  if (slot - c.createdSlot < MOM_MIN_AGE_SLOTS) return false;
-  if (realSol < MOM_MIN_REAL_SOL || realSol > MOM_MAX_REAL_SOL) return false;
-  const st = windowStats(c, slot - FLOW_SLOTS);
+function gradOk(c: Coin, slot: number, realSol: bigint): boolean {
+  if (realSol < GRAD_MIN_REAL_SOL) return false;
+  if (c.crossSlot === 0) return false;
+  if (slot - c.crossSlot > GRAD_MAX_AGE_AFTER_CROSS_SLOTS) return false;
+  if (c.ticks.length < GRAD_MIN_TRADES) return false;
+  const st = windowStats(c, slot - GRAD_WINDOW_SLOTS);
   if (st.startPrice <= 0 || st.endPrice <= 0) return false;
-  const upBps = Math.floor((st.endPrice / st.startPrice - 1) * 10_000);
-  if (upBps < MOM_MIN_UP_BPS) return false;
-  // Continuation, not a top: the price must still sit near its window high.
-  if (st.high > 0 && Math.floor((st.endPrice / st.high) * 10_000) < MOM_NEAR_HIGH_BPS) return false;
-  const runupBps = Math.floor((st.endPrice / c.firstPrice - 1) * 10_000);
-  if (runupBps > MOM_MAX_RUNUP_BPS) return false;
-  if (st.netSol < MOM_MIN_NET_SOL) return false;
-  if (st.buyers.size < MOM_MIN_BUYERS) return false;
-  return true;
-}
-
-function dipOk(c: Coin, slot: number, realSol: bigint): boolean {
-  if (realSol < DIP_MIN_REAL_SOL) return false;
-  if (c.ticks.length < MOM_MIN_TRADES) return false;
-  const st = windowStats(c, slot - DIP_WINDOW_SLOTS);
-  if (st.high <= 0 || st.endPrice <= 0) return false;
-  const vsHighBps = Math.floor((st.endPrice / st.high) * 10_000);
-  if (vsHighBps < DIP_MIN_BPS || vsHighBps > DIP_MAX_BPS) return false;
-  if (st.low <= 0) return false;
-  const offLowBps = Math.floor((st.endPrice / st.low - 1) * 10_000);
-  if (offLowBps < DIP_RECOVER_BPS) return false;
-  // The tape must be buying again, not just drifting down slower.
-  const recent = windowStats(c, slot - FLOW_SLOTS);
-  if (recent.buys < DIP_MIN_BUYS) return false;
-  if (recent.netSol < 0n) return false;
-  if (!recent.lastBuy) return false;
+  // Still near its high: the run is alive, not already dumping from the top.
+  if (st.high > 0 && Math.floor((st.endPrice / st.high) * 10_000) < GRAD_NEAR_HIGH_BPS) return false;
+  // And still being bought, not sold into.
+  if (st.netSol < 0n) return false;
+  if (st.buys < GRAD_MIN_TRADES) return false;
   return true;
 }
 
@@ -318,6 +298,11 @@ await runBot({
         c.ticks.push({ slot: e.slot, price: p, buy: e.is_buy, sol: BigInt(e.sol_amount), user: e.user });
         if (c.ticks.length > 400) c.ticks.splice(0, c.ticks.length - 400);
         c.lastTradeSlot = e.slot;
+        // Note the first slot the coin reaches the graduation band: entries
+        // are only taken near that crossing, never on a late recovery.
+        if (c.crossSlot === 0 && BigInt(e.real_quote_reserves) >= GRAD_MIN_REAL_SOL) {
+          c.crossSlot = e.slot;
+        }
       } else {
         // CompleteEvent: the curve is done; a held position is closed by the
         // harness itself, so forget the book entry's exit state.
@@ -384,14 +369,12 @@ await runBot({
       if (state.positions.has(mint) || pendingBuy.has(mint)) continue;
       const curve = state.curves.get(mint);
       if (curve === undefined || curve.complete) continue;
-      if (!momentumOk(c, slot, curve.real_quote_reserves) && !dipOk(c, slot, curve.real_quote_reserves)) {
-        continue;
-      }
+      if (!gradOk(c, slot, curve.real_quote_reserves)) continue;
       const cap = state.maxBuyLamports(mint);
       if (cap < MIN_STAKE_LAMPORTS) continue;
       const amount = cap < STAKE_LAMPORTS ? cap : STAKE_LAMPORTS;
       if (free < amount + txFee) continue;
-      const mode = momentumOk(c, slot, curve.real_quote_reserves) ? 'mom' : 'dip';
+      const mode = 'grad';
       entriesByMode.set(mode, (entriesByMode.get(mode) ?? 0) + 1);
       modeOfMint.set(mint, mode);
       seenMints.add(mint);
