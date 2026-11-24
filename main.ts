@@ -326,15 +326,15 @@ await runBot({
     }
 
     // --- exits first: free a slot before deciding new entries --------------
-    const pendingSell = new Set<string>();
+    const pendingSellMints = new Set<string>();
     const pendingBuy = new Set<string>();
     for (const p of state.pending.values()) {
-      if (p.order.side === 'sell') pendingSell.add(p.order.mint);
+      if (p.order.side === 'sell') pendingSellMints.add(p.order.mint);
       else pendingBuy.add(p.order.mint);
     }
 
     for (const [mint, pos] of state.positions) {
-      if (pendingSell.has(mint)) continue;
+      if (pendingSellMints.has(mint)) continue;
       const curve = state.curves.get(mint);
       if (curve === undefined || curve.complete) continue;
       const h = held.get(mint);
